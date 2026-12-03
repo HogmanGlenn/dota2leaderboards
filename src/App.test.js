@@ -1605,3 +1605,29 @@ test.each(legacyLinkCases)("keeps existing $region $format custom URLs and all t
   expect(screen.getByLabelText("Show rank change")).toHaveTextContent("7 days");
   expect(window.localStorage.getItem(PIN_STORAGE_KEY)).toBeNull();
 });
+
+test.each([
+  ["europe", "europe", "Europe"],
+  ["americas", "americas", "Americas"],
+  ["china", "china", "China"],
+  ["southeast-asia", "se_asia", "Southeast Asia"],
+])("legacy /%s/all URLs retain their region and settings", async (path, region, title) => {
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => createPayload(60) });
+  const url = `/${path}/all/?limit=50`;
+  window.history.replaceState({}, "", url);
+  const canonical = document.createElement("link");
+  canonical.rel = "canonical";
+  document.head.appendChild(canonical);
+  try {
+    render(<App />);
+    await screen.findByText("Player 50");
+    await waitFor(() => expect(document.title).toBe(`Dota 2 Leaderboard | ${title}`));
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/data/${region}/v0001.json`), expect.any(Object));
+    expect(window.location.pathname + window.location.search).toBe(url);
+    expect(screen.getByText("Player 50")).toBeInTheDocument();
+    expect(screen.queryByText("Player 51")).not.toBeInTheDocument();
+    expect(canonical.href).toBe(`https://dota2leaderboards.com/${path}/`);
+  } finally {
+    canonical.remove();
+  }
+});

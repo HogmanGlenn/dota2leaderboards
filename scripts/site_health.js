@@ -20,6 +20,63 @@ function snapshotProblems(region, payload, now = Date.now()) {
   return problems;
 }
 
+async function fetchPublished(url, fetchImpl) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetchImpl(url, {
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20_000),
+      });
+      if (attempt === 1 || (response.status !== 429 && response.status < 500)) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      if (attempt === 1) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+function monitoredPagePaths(xml) {
+  const urls = Array.from(xml.matchAll(/<loc>([^<]+)<\/loc>/g), (match) => match[1]);
+  if (!/<urlset\b/.test(xml) || !xml.includes("</urlset>") || !urls.length || new Set(urls).size !== urls.length) {
+    throw new Error("Sitemap is empty, malformed, or contains duplicate URLs.");
+  }
+  for (const value of urls) {
+    const url = new URL(value);
+    if (url.origin !== SITE_URL || url.username || url.password || url.search || url.hash || url.href !== value) {
+      throw new Error("Sitemap contains a noncanonical or external URL.");
+    }
+  }
+  const paths = ["/"];
+  if (!urls.includes(`${SITE_URL}/`)) throw new Error("Sitemap is missing the homepage.");
+  for (const region of REGIONS) {
+    const basePath = `/${region === "se_asia" ? "southeast-asia" : region}/`;
+    if (!urls.includes(`${SITE_URL}${basePath}`)) throw new Error(`Sitemap is missing ${basePath}`);
+    paths.push(basePath);
+    const pagePattern = new RegExp(`^${basePath}page/([1-9][0-9]*)/$`);
+    const pagination = urls.map((url) => new URL(url).pathname)
+      .filter((pathname) => pagePattern.test(pathname))
+      .sort((a, b) => Number(a.match(/\/page\/(\d+)\/$/)[1]) - Number(b.match(/\/page\/(\d+)\/$/)[1]));
+    if (pagination.length) paths.push(pagination[Math.floor(pagination.length / 2)]);
+  }
+  return paths;
+}
+
+function leaderboardPageProblems(pathname, html, robots = "") {
+  const problems = [];
+  if (!/id=["']root["']/.test(html) || !html.includes("Dota 2 Leaderboard") || !/<tbody\b[^>]*>\s*<tr\b/.test(html)) {
+    problems.push(`${pathname}: published page is missing its leaderboard.`);
+  }
+  const canonicals = Array.from(html.matchAll(/<link\b[^>]*\brel=["']canonical["'][^>]*>/g));
+  const canonical = canonicals[0]?.[0].match(/\bhref=["']([^"']+)["']/)?.[1];
+  if (canonicals.length !== 1 || canonical !== `${SITE_URL}${pathname}`) {
+    problems.push(`${pathname}: published page has an incorrect canonical URL.`);
+  }
+  if (/noindex/i.test(robots) || /<meta\b[^>]*\bcontent=["'][^"']*\bnoindex\b/i.test(html)) {
+    problems.push(`${pathname}: published leaderboard is marked noindex.`);
+  }
+  return problems;
+}
+
 async function collectProblems({ github, context, fetchImpl = fetch, now = Date.now() }) {
   const problems = [];
   const checks = [
@@ -32,23 +89,24 @@ async function collectProblems({ github, context, fetchImpl = fetch, now = Date.
       return run.conclusion === "success" ? [] : [`${workflow}: ${run.conclusion}. ${run.html_url}`];
     }),
     ...REGIONS.map(async (region) => {
-      const response = await fetchImpl(`${SITE_URL}/data/${region}/v0001.json`, {
-        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20_000),
-      });
+      const response = await fetchPublished(`${SITE_URL}/data/${region}/v0001.json`, fetchImpl);
       if (!response.ok) return [`${region}: published data returned HTTP ${response.status}.`];
       return snapshotProblems(region, await response.json(), now);
     }),
     (async () => {
-      const response = await fetchImpl(`${SITE_URL}/`, {
-        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20_000),
-      });
-      if (!response.ok) return [`Homepage returned HTTP ${response.status}.`];
-      const html = await response.text();
-      return /id=["']root["']/.test(html) && html.includes("Dota 2 Leaderboard")
-        ? [] : ["Homepage did not contain the leaderboard application."];
+      const response = await fetchPublished(`${SITE_URL}/sitemap.xml`, fetchImpl);
+      if (!response.ok) return [`Sitemap returned HTTP ${response.status}.`];
+      const paths = monitoredPagePaths(await response.text());
+      const pages = await Promise.allSettled(paths.map(async (pathname) => {
+        const page = await fetchPublished(`${SITE_URL}${pathname}`, fetchImpl);
+        if (!page.ok) return [`${pathname}: published page returned HTTP ${page.status}.`];
+        return leaderboardPageProblems(pathname, await page.text(), page.headers?.get("x-robots-tag") || "");
+      }));
+      return pages.flatMap((page, index) => page.status === "fulfilled" ? page.value
+        : [`${paths[index]}: health check could not complete (${page.reason.message}).`]);
     })(),
   ];
-  const labels = [...WORKFLOWS, ...REGIONS, "Homepage"];
+  const labels = [...WORKFLOWS, ...REGIONS, "Sitemap and leaderboard pages"];
   const results = await Promise.allSettled(checks);
   results.forEach((result, index) => {
     if (result.status === "fulfilled") problems.push(...result.value);
@@ -87,7 +145,7 @@ async function publishIncident({ github, context, problems, test = false }) {
     await github.rest.issues.createComment({
       ...context.repo, issue_number: issue.number,
       body: test ? "Notification test completed. The alert was created with an owner mention and assignment."
-        : "Publishing recovered: the latest refresh and deployment succeeded, all four published regions are fresh, and the homepage is available.",
+        : "Publishing recovered: the latest refresh and deployment succeeded, all four published regions are fresh, and the sitemap and sampled leaderboard pages passed their checks.",
     });
     await github.rest.issues.update({
       ...context.repo, issue_number: issue.number, state: "closed", state_reason: "completed",
@@ -102,7 +160,7 @@ async function monitor({ github, context, core }) {
   const url = await publishIncident({ github, context, problems, test });
   if (test) core.info(`Notification test completed: ${url}`);
   else if (problems.length) core.setFailed(`${problems.join("\n")}\nIncident: ${url}`);
-  else core.info("Publishing and all four live leaderboards are healthy.");
+  else core.info("Publishing, all four live leaderboards, and sampled SEO pages are healthy.");
 }
 
-module.exports = { snapshotProblems, collectProblems, publishIncident, monitor };
+module.exports = { snapshotProblems, monitoredPagePaths, leaderboardPageProblems, collectProblems, publishIncident, monitor };

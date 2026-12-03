@@ -140,6 +140,12 @@ try {
     assert.deepEqual(published.leaderboard, original.leaderboard, "Build must preserve every row, identity key, alias, and Ctrl+F input");
     assert.equal(published.fetched_at, original.fetched_at);
   });
+  regions.forEach((region) => {
+    const canonicalHtml = fs.readFileSync(path.join(buildDir, region.path, "index.html"), "utf8");
+    const legacyHtml = fs.readFileSync(path.join(buildDir, region.path, "all", "index.html"), "utf8");
+    assert.equal(legacyHtml, canonicalHtml, "Legacy all URLs must serve the same region, data preload, and canonical");
+    assert.ok(!fs.readFileSync(sitemapPath, "utf8").includes(`/${region.path}/all/`));
+  });
   const visited = new Set();
   const queue = ["/"];
   while (queue.length) {

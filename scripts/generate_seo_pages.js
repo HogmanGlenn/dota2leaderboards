@@ -381,6 +381,11 @@ function writeSeoPages(buildDir, pages) {
       `$1/data/${page.region.key}/v0001.json`
     );
     fs.writeFileSync(outputPath, replaceSeoBody(html, page, pages), "utf8");
+    if (page.type === "region" && page.pageNumber === 1) {
+      const legacyDir = path.join(path.dirname(outputPath), "all");
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.copyFileSync(outputPath, path.join(legacyDir, "index.html"));
+    }
   });
 }
 
